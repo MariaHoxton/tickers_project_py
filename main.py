@@ -6,7 +6,7 @@ import aiofiles
 import os
 import shutil
 import aiohttp
-
+import csv
 
 class ConnectionTimeout(Exception):
     pass
@@ -43,14 +43,20 @@ async def send_request(url: str, session):
         print("Запрос истёк по времени")
         raise ConnectionTimeout()
 
+def writing_data(filepath: str, headers: list, data: list):
+    with open(filepath, 'w', newline='') as file:
+        writer = csv.DictWriter(file, fieldnames=headers, delimiter=';', quoting=csv.QUOTE_NONNUMERIC)
+        writer.writeheader()  # заголовки
+        writer.writerows(data) 
 
-async def write_data_into_file(company: str, data: dict) -> None:
-    filepath = MOEX_DATA_PATH + company + '.txt'
-    formatted_data = [f"{date}\t{close_cost}" for date, close_cost in data.items()]
-    joined_data = f"\n".join(formatted_data) + '\n'
+
+async def write_data_to_CSV(company: str, data: list) -> None:
+    filepath = MOEX_DATA_PATH + company + '.csv'
+    headers = [item for item in data[0].keys()]
     
-    async with aiofiles.open(filepath, 'a') as file:
-        await file.write(joined_data)
+    loop = asyncio.get_running_loop()
+    # Без создания пула потоков каждый раз
+    await loop.run_in_executor(None, writing_data, filepath, headers, data)
         
 
 def prepare_moex_dir() -> None:
@@ -59,7 +65,7 @@ def prepare_moex_dir() -> None:
     os.mkdir(MOEX_DATA_PATH)
 
 
-async def handle_one_page(loop, ticker: str, start_value: int, session) -> None:
+async def handle_one_page(loop, ticker: str, start_value: int, session) -> list:
     # Запрос исторических цен формируется по правилу:
     # получаем данные без лишней информации ?iss.only=history.cursor&iss.meta=off 
     url = f"http://iss.moex.com/iss/history/engines/stock/markets/shares/boards/TQBR/securities/{ticker}.json??iss.only=history&iss.meta=off&start={start_value}"
@@ -78,47 +84,56 @@ async def handle_one_page(loop, ticker: str, start_value: int, session) -> None:
 
     # Если в data пусто, то уже все страницы компании (и записи, соответственно) обработаны
     if not response_result['history']['data']:
-        return
+        return []
 
-    filtered_info = dict()
-    filtered_info[ticker] = dict()
+    one_page_data = list()
 
     # Идем по строчкам data
     for data in response_result['history']['data']:
         date = data[i_column_date]
         close_cost = data[i_column_close]  # Цена закрытия обычно используется как индикатор в качестве анализа исторического движения цены или расчета показателей доходности на большом интервале времени.
-        filtered_info[ticker].setdefault(date, close_cost)
-            
-    files_tasks = [asyncio.create_task(write_data_into_file(company, data)) for company, data in filtered_info.items()]
-    await asyncio.gather(*files_tasks)
-
+        one_page_data.append({'date': date, 'CLOSE': close_cost})
     # могут быть данные ["TQBR", "2022-01-07", "Сбербанк", "SBER", 0, 0, null, null, null, 293.86, null, null, 0, 291.56, 291.69, 293.86, 16762234201.4, 1951406.1, 16762234201.4, 0, 3, "SUR", null, null]
+
+    return one_page_data
+
 
 
 async def run_tickers_handler(ticker: str, values: list, loop, session):
-    while(values[0] < values[1]):
-        start_value = values[0]
-        try:
-            await handle_one_page(loop, ticker, start_value, session)
-        except ConnectionTimeout:
-            print(f"Слишком долгое ожидание ответа от iss.moex.com")
-            return
-        except ValueError as err:
-            print(f"{err}")
-            return
-        # записываем новое значение, на следующей итерации будет новый start
-        tickers_values[ticker][0] = start_value + values[2]
-    
+    all_company_data = []
 
+    total = values[1]
+    pagesize = values[2]
+    pages = (total+ pagesize - 1) // pagesize  # для правильного округления страниц
+
+    # Идем через семафор, чтобы ограничить количество одновременных запросов
+    # Замыкание тут или можно вынести отдельно
+    semaphore = asyncio.Semaphore(10)
+    async def semaphore_handler(start_value):
+        async with semaphore:
+            return await handle_one_page(loop, ticker, start_value, session)
+
+    semaph_tasks = [semaphore_handler(i * pagesize) for i in range(pages)]  # идем по страницам
+    page_results = await asyncio.gather(*semaph_tasks, return_exceptions=True)
+
+    for intermediate_result in page_results:
+        if intermediate_result:
+            all_company_data.extend(intermediate_result)
+    
+    # Записываем в файл CSV за один раз для каждого тикера:
+    if all_company_data:
+        await write_data_to_CSV(ticker, all_company_data)
+        
 
 async def main():
     prepare_moex_dir()
 
     # Подготавливаем соединение:
     headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win6; x64)'}
-    conn = aiohttp.TCPConnector(limit=10)
+    conn = aiohttp.TCPConnector(limit=15)
     session = aiohttp.ClientSession(connector=conn, headers=headers)
-    
+
+    #start_time = time.perf_counter()
     global tickers_values
     tickers_values = dict()
     tickers_names = [t async for t in gen_get_ticker()]
@@ -126,13 +141,13 @@ async def main():
     loop = asyncio.get_running_loop()
     prepare_responses = []
     try:
-        for url in urls_tickers:
-            temp = await send_request(url, session)
-            prepare_responses.append(temp)
+        tasks = [send_request(url, session) for url in urls_tickers]
+        prepare_responses = await asyncio.gather(*tasks, return_exceptions=True)
     except ConnectionTimeout:
         print(f"Слишком долгое ожидание ответа от iss.moex.com")
         return
-
+    #print(f"Время выполнения подключений к серверу MOEX: {time.perf_counter() - start_time}")
+    
     # Собираем данные о количестве записей (н-р, 'SBER': [0, 3452, 100])
     for r in prepare_responses:
         company = r['history']['data'][0][r['history']['columns'].index('SECID')]
@@ -140,17 +155,15 @@ async def main():
         pagesize = r['history.cursor']['data'][0][r['history.cursor']['columns'].index('PAGESIZE')]
         tickers_values[company] = [0, total, pagesize]
 
-    
-    
-    # асинхронный вариант:
+    #start_time = time.perf_counter()
     tasks = [asyncio.create_task(run_tickers_handler(ticker, values, loop, session)) for ticker, values in tickers_values.items()]
     # return_exceptions=True чтобы один тикер не ломал все остальные
     results = await asyncio.gather(*tasks, return_exceptions=True)
-    print(f"{results=}")
-    #добавить колбэки, чтобы отследить всё ли сделалось успешно
-
+    #print(f"{results=}")
+    #print(f"Время выполнения handler: {time.perf_counter() - start_time}")
+    
     await session.close()
-    # всего 7 секунд вместо 60 (заменила request и run_in_executor на aiohttp)
+    
 
 if __name__ == "__main__":
     start_time = time.perf_counter()
