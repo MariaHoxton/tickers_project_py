@@ -1,0 +1,19 @@
+﻿# Мусор Python
+*.pyc
+
+# Системный мусор Windows
+Thumbs.db
+Desktop.ini
+
+# Личные файлы
+gitignore
+moex data/
+#backup.txt
+#git.txt
+#info
+#SBER.pdf
+#tickers.txt
+#v2.1_txt_files.txt
+#v2.2_csv_files.txt
+#вариант 1-requests and run_in_executor_60сек.txt
+#вариант 2-aiohttp_7сек.txt
