@@ -1,8 +1,8 @@
 import asyncio
-import requests
+#import requests
 import time
-import concurrent.futures
-import aiofiles
+#import concurrent.futures
+#import aiofiles
 import os
 import shutil
 import aiohttp
@@ -35,7 +35,7 @@ async def send_request(url: str, session):
             return await response.json()
     except aiohttp.ClientResponseError as err:
         print(f"HTTP ошибка: {err}")
-        raise ConnectionTimeout()  # поднимаем исключение на уровень выше (в executor_handler)
+        raise ConnectionTimeout()
     except aiohttp.ClientConnectionError:
         print("Нет соединения с сервером")
         raise ConnectionTimeout()
@@ -70,10 +70,10 @@ async def handle_one_page(loop, ticker: str, start_value: int, session) -> list:
     # получаем данные без лишней информации ?iss.only=history.cursor&iss.meta=off 
     url = f"http://iss.moex.com/iss/history/engines/stock/markets/shares/boards/TQBR/securities/{ticker}.json??iss.only=history&iss.meta=off&start={start_value}"
 
-    try:
-        response_result = await send_request(url, session)
-    except ConnectionTimeout:
-        raise ConnectionTimeout()  # пробрасываем исключение выше (в main)
+    #try:
+    response_result = await send_request(url, session)
+    #except ConnectionTimeout:
+        #raise ConnectionTimeout()  # пробрасываем исключение выше
     
     try:
         i_company_name = response_result['history']['columns'].index('SECID')
@@ -111,7 +111,11 @@ async def run_tickers_handler(ticker: str, values: list, loop, session):
     semaphore = asyncio.Semaphore(10)
     async def semaphore_handler(start_value):
         async with semaphore:
-            return await handle_one_page(loop, ticker, start_value, session)
+            try:
+                return await handle_one_page(loop, ticker, start_value, session)
+            except ConnectionTimeout as err:
+                print(f"Error: {ticker} - {err}")
+                return None
 
     semaph_tasks = [semaphore_handler(i * pagesize) for i in range(pages)]  # идем по страницам
     page_results = await asyncio.gather(*semaph_tasks, return_exceptions=True)
@@ -161,7 +165,10 @@ async def main():
     results = await asyncio.gather(*tasks, return_exceptions=True)
     #print(f"{results=}")
     #print(f"Время выполнения handler: {time.perf_counter() - start_time}")
-    
+    for res in results:
+        if isinstance(res, Exception):
+            print(f"Тикер упал с ошибкой {res}")
+            
     await session.close()
     
 
